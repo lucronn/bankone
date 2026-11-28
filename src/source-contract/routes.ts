@@ -236,7 +236,15 @@ async function matchingModels(ctx: SourceContext, selector: VehicleSelector): Pr
       fail("INVALID_UPSTREAM_RESPONSE", "Ford models lookup has an invalid shape", 502);
     return mappedFordVehicles(ctx, selector, [makes.bytes, models.bytes], rows(models.envelope));
   }
-  const ids = [...new Set(rows(models.envelope).filter((item) => matchesModel(textField(item, "modelName", "model", "name", "vehicleModel"), selector.model)).flatMap(modelVehicleIds))];
+  const advertised = rows(models.envelope).map((item) => ({
+    item, label: textField(item, "modelName", "model", "name", "vehicleModel"),
+  }));
+  const requestedModel = normalizeLabel(selector.model);
+  // Exact supplier rows define this model's scope. Prefix matching is only
+  // needed when the catalog has no exact label, such as for drivetrain aliases.
+  const exact = advertised.filter(({ label }) => requestedModel && normalizeLabel(label) === requestedModel);
+  const choices = exact.length ? exact : advertised.filter(({ label }) => matchesModel(label, selector.model));
+  const ids = [...new Set(choices.flatMap(({ item }) => modelVehicleIds(item)))];
   if (ids.length > 200) fail("INVALID_UPSTREAM_RESPONSE", "Vehicle selection exceeds the supported bound", 502);
   const catalog = chooseCatalog(make, ctx.deps.config.upstream.allowedContentSources);
   if (!ids.length) return { sources: [makes.bytes, models.bytes], catalog, vehicles: [] as RecordValue[] };
