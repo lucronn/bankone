@@ -94,7 +94,7 @@ function fordFamily(text: string): string {
   return normalizeLabel(text.replace(driveWords, ""));
 }
 
-function fordVariantMatch(labels: string, engine: string, requestedEngine: number | undefined,
+function variantMatch(labels: string, engine: string, requestedEngine: number | undefined,
     requestedDrive: Set<string>, requestedTrim: string): boolean | undefined {
   const knownDrive = drivetrainLabels(labels);
   if (requestedDrive.size && knownDrive.size &&
@@ -225,6 +225,49 @@ function register(app: FastifyInstance, method: "get" | "post", url: string, dep
     catch (error) { const result = sourceError(error, requestId); return reply.code(result.status).send(result.body); }
   });
 }
+
+const modelLabel = (row: RecordValue) => textField(row, "modelName", "model", "name", "vehicleModel");
+
+// Some catalogs return the engine name only on the model roster. The later
+// vehicles response confirms the ID and model, but may omit every engine field.
+function withRosterEngines(models: RecordValue[], vehicles: RecordValue[], selector: VehicleSelector) {
+  const engines = new Map<string, { model: string; name: string }>();
+  for (const row of models) {
+    if (!Array.isArray(row.engines)) continue;
+    const model = modelLabel(row);
+    for (const engine of row.engines) {
+      const id = textField(engine, "id");
+      const name = textField(engine, "name");
+      if (!id || !name) continue;
+      const prior = engines.get(id);
+      if (prior && (prior.name !== name || prior.model !== model))
+        fail("INVALID_UPSTREAM_RESPONSE", "Conflicting engine identities", 502);
+      engines.set(id, { model, name });
+    }
+  }
+
+  const requestedDrive = drivetrainLabels(selector.model);
+  return vehicles.flatMap((vehicle) => {
+    const id = textField(vehicle, "vehicleId", "id", "vehicle_id");
+    const mapped = engines.get(id);
+    if (!mapped) return [vehicle];
+    const model = textField(vehicle, "model", "modelName", "vehicleModel");
+    if (model && normalizeLabel(model) !== normalizeLabel(mapped.model)) return [];
+    const detail = textField(vehicle, "vehicleName", "displayName", "name");
+    const engine = [vehicle.engine, vehicle.engineName, vehicle.engineDescription, mapped.name].join(" ");
+    const label = [mapped.model, detail, vehicle.drivetrain, vehicle.driveType, vehicle.driveTrain].join(" ");
+    const litres = declaredDisplacement(mapped.name);
+    if (litres === undefined) return [vehicle];
+    if (!variantMatch(label, engine, litres, requestedDrive, "")) return [];
+    const name = detail || `${selector.year} ${selector.make} ${mapped.model}`;
+    return [{
+      ...vehicle, engine: mapped.name,
+      vehicleName: name.includes(mapped.name) ? name : `${name} ${mapped.name}`,
+      rosterEngine: true,
+    }];
+  });
+}
+
 async function matchingModels(ctx: SourceContext, selector: VehicleSelector): Promise<ModelMatches> {
   const makes = await fetchSource(ctx, "makes", { year: selector.year });
   const selectedMake = rows(makes.envelope).find((item) => matchesMake(textField(item, "makeName", "name", "make"), selector.make));
@@ -236,13 +279,28 @@ async function matchingModels(ctx: SourceContext, selector: VehicleSelector): Pr
       fail("INVALID_UPSTREAM_RESPONSE", "Ford models lookup has an invalid shape", 502);
     return mappedFordVehicles(ctx, selector, [makes.bytes, models.bytes], rows(models.envelope));
   }
-  const ids = [...new Set(rows(models.envelope).filter((item) => matchesModel(textField(item, "modelName", "model", "name", "vehicleModel"), selector.model)).flatMap(modelVehicleIds))];
+  const roster = rows(models.envelope);
+  const requested = normalizeLabel(selector.model);
+  const hasExactEngineModel = roster.some((item) =>
+    Array.isArray(item.engines) && normalizeLabel(modelLabel(item)) === requested);
+  const selected = roster.filter((item) => {
+    const name = modelLabel(item);
+    if (!Array.isArray(item.engines)) return matchesModel(name, selector.model);
+    // Keep neighboring trims out of a named model's engine list.
+    if (hasExactEngineModel) return normalizeLabel(name) === requested;
+    return matchesModel(name, selector.model, false);
+  });
+  const ids = [...new Set(selected.flatMap(modelVehicleIds))];
   if (ids.length > 200) fail("INVALID_UPSTREAM_RESPONSE", "Vehicle selection exceeds the supported bound", 502);
-  const catalog = chooseCatalog(make, ctx.deps.config.upstream.allowedContentSources);
+  const allowed = ctx.deps.config.upstream.allowedContentSources;
+  const advertised = textField(models.envelope.body, "contentSource");
+  const catalog = advertised || chooseCatalog(make, allowed);
   if (!ids.length) return { sources: [makes.bytes, models.bytes], catalog, vehicles: [] as RecordValue[] };
+  if (!allowed.includes(catalog)) fail("UPSTREAM_UNAVAILABLE", "Advertised vehicle catalog is unavailable", 502);
   const vehicles = await fetchSource(ctx, "vehicles", { contentSource: catalog, vehicleIds: ids.join(",") });
   const sources = [makes.bytes, models.bytes, vehicles.bytes];
-  let resolved = rows(vehicles.envelope);
+  const confirmed = rows(vehicles.envelope).filter((item) => ids.includes(textField(item, "vehicleId", "id", "vehicle_id")));
+  let resolved = withRosterEngines(selected, confirmed, selector);
   if (selector.vin) {
     const vin = await fetchSource(ctx, "vinVehicle", { vin: selector.vin });
     sources.push(vin.bytes);
@@ -346,13 +404,13 @@ export function registerSourceContractRoutes(app: FastifyInstance, deps: ApiRout
       if (requestedMarket && ((region && region !== requestedMarket) || (market && market !== requestedMarket))) return null;
       const sourceLabel = textField(item, "vehicleName", "displayName", "name", "modelName");
       const engine = textField(item, "engine", "engineName", "engineDescription");
-      if (result.fordModelId) {
+      if (result.fordModelId || item.rosterEngine === true) {
         const mappedLabel = textField(item, "fordMappingLabel");
         const drives = [item.drivetrain, item.driveType, item.driveTrain].filter((value) => typeof value === "string");
         const engineLabels = [item.engine, item.engineName, item.engineDescription].filter((value) => typeof value === "string").join(" ");
         const labels = [sourceLabel, mappedLabel, ...drives].join(" ");
-        const match = fordVariantMatch(labels, engineLabels, requestedEngine, requestedDrive, requestedTrim);
-        if (match === undefined) needsFordName.push({ vehicleId, labels, engine: engineLabels });
+        const match = variantMatch(labels, engineLabels, requestedEngine, requestedDrive, requestedTrim);
+        if (result.fordModelId && match === undefined) needsFordName.push({ vehicleId, labels, engine: engineLabels });
         return match ? candidate(vehicleId, sourceLabel || mappedLabel || `${selector.year} ${selector.make} configuration`) : null;
       }
       const label = sourceLabel || `${selector.year} ${selector.make} ${selector.model}`;
@@ -387,7 +445,7 @@ export function registerSourceContractRoutes(app: FastifyInstance, deps: ApiRout
         const key = normalizeLabel(name);
         if (!key.includes(model) || nameCounts.get(key) !== 1)
           fail("INVALID_UPSTREAM_RESPONSE", "Ford lookup lacks required vehicle details", 502, true);
-        const match = fordVariantMatch(`${labels} ${name}`, engine, requestedEngine, requestedDrive, requestedTrim);
+        const match = variantMatch(`${labels} ${name}`, engine, requestedEngine, requestedDrive, requestedTrim);
         if (match === undefined) fail("INVALID_UPSTREAM_RESPONSE", "Ford lookup lacks required vehicle details", 502, true);
         result.sources.push(bytes);
         if (match) candidates.push(candidate(vehicleId, name));

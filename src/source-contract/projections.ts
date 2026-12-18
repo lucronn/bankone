@@ -39,10 +39,10 @@ export function matchesMake(candidate: string, requested: string): boolean {
   const right = normalizeLabel(requested);
   return (aliases[left] ?? left).replace(/truck$/, "") === (aliases[right] ?? right).replace(/truck$/, "");
 }
-export function matchesModel(candidate: string, requested: string): boolean {
+export function matchesModel(candidate: string, requested: string, allowShorter = true): boolean {
   const left = normalizeLabel(candidate);
   const right = normalizeLabel(requested).replace(/(?:2wd|4wd|awd|fwd|rwd)$/, "");
-  return !!left && !!right && (left.startsWith(right) || right.startsWith(left));
+  return !!left && !!right && (left.startsWith(right) || (allowShorter && right.startsWith(left)));
 }
 export function chooseCatalog(make: string, allowed: readonly string[]): string {
   const normalized = normalizeLabel(make);

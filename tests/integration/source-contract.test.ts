@@ -60,6 +60,103 @@ describe("Bankone source contract", () => {
     await app.close();
   });
 
+  it.each([
+    { make: "Pontiac", contentSource: "GeneralMotors" },
+    { make: "Lexus", contentSource: "Toyota" },
+  ])("uses the catalog advertised by $make for both lookup and vehicle references", async ({ make, contentSource }) => {
+    const selector = { year: 2004, make, model: "Example" };
+    const app = await appWithTransport(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/m1/api/year/2004/makes") return json([{ make }]);
+      if (path === `/m1/api/year/2004/make/${make}/models`)
+        return json({ contentSource, models: [{ id: "v1", model: selector.model }] });
+      if (path === `/m1/api/source/${contentSource}/vehicles`) return json([{ id: "v1", model: selector.model }]);
+      throw new Error(`Unexpected fixture route: ${path}`);
+    });
+    try {
+      const response = await app.inject({ method: "POST", url: "/v1/vehicle-resolutions", payload: selector });
+      expect(response.statusCode, response.body).toBe(200);
+      const { candidates } = response.json();
+      expect(candidates).toHaveLength(1);
+      expect(decodeReference(candidates[0].opaque_ref, config.sourceRefs, "vehicle")).toMatchObject({
+        catalog: contentSource, vehicleId: "v1",
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  describe("models with nested engines", () => {
+    const selector = { year: 2022, make: "BMW", model: "230i Base" };
+    const engines = [{ id: "v1", name: "2.0L L4 Turbo" }, { id: "v2", name: "3.0L L6" }];
+    function engineApp(vehicles: { id: string; model: string; engineDescription?: string; drivetrain?: string }[]) {
+      return appWithTransport(async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path === "/m1/api/year/2022/makes") return json([{ make: "BMW" }]);
+        if (path === "/m1/api/year/2022/make/BMW/models")
+          return json({ models: [
+            { id: "model", model: selector.model, engines },
+            { id: "sibling", model: "230i", engines: [{ id: "v3", name: "2.0L L4" }] },
+          ] });
+        if (path === "/m1/api/source/Motor/vehicles") {
+          const ids = new URL(request.url).searchParams.get("vehicleIds")?.split(",");
+          expect(ids).toEqual(["v1", "v2"]);
+          return json(vehicles);
+        }
+        throw new Error(`Unexpected fixture route: ${path}`);
+      });
+    }
+
+    it("binds each catalog and resolution label to the same engine ID regardless of vehicle order", async () => {
+      const app = await engineApp([{ id: "v2", model: selector.model }, { id: "v1", model: selector.model }]);
+      try {
+        const catalog = await app.inject({
+          method: "GET", url: "/v1/catalog/configurations?year=2022&make=BMW&model=230i%20Base",
+        });
+        expect(catalog.statusCode, catalog.body).toBe(200);
+        const { items } = catalog.json();
+        expect(items).toHaveLength(2);
+        for (const engine of engines) {
+          const ref = encodeReference({ kind: "vehicle", catalog: "Motor", vehicleId: engine.id }, config.sourceRefs);
+          expect(items).toContainEqual(expect.objectContaining({
+            opaque_ref: ref, engine: engine.name, configuration: expect.stringContaining(engine.name),
+          }));
+          const response = await app.inject({
+            method: "POST", url: "/v1/vehicle-resolutions", payload: { ...selector, configuration: engine.name.split(" ")[0] },
+          });
+          expect(response.statusCode, response.body).toBe(200);
+          expect(response.json().candidates).toEqual([
+            expect.objectContaining({ opaque_ref: ref, label: expect.stringContaining(engine.name) }),
+          ]);
+        }
+      } finally {
+        await app.close();
+      }
+    });
+
+    const vehicle = { id: "v1", model: selector.model };
+    const awdModel = "230i Base AWD";
+    it.each([
+      { reason: "unrequested ID", model: selector.model, row: { ...vehicle, id: "other" }, matches: 0 },
+      { reason: "different model", model: selector.model, row: { ...vehicle, model: "230i xDrive Base" }, matches: 0 },
+      { reason: "conflicting engine", model: selector.model, row: { ...vehicle, engineDescription: "3.0L L6" }, matches: 0 },
+      { reason: "missing drive", model: awdModel, row: vehicle, matches: 0 },
+      { reason: "wrong drive", model: awdModel, row: { ...vehicle, drivetrain: "RWD" }, matches: 0 },
+      { reason: "confirmed drive", model: awdModel, row: { ...vehicle, drivetrain: "AWD" }, matches: 1 },
+    ])("requires source evidence for the requested fitment ($reason)", async ({ model, row, matches }) => {
+      const app = await engineApp([row]);
+      try {
+        const response = await app.inject({
+          method: "POST", url: "/v1/vehicle-resolutions", payload: { ...selector, model, configuration: "2.0L" },
+        });
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.json().candidates).toHaveLength(matches);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
   it("excludes vehicle rows with an explicitly conflicting market or displacement", async () => {
     const app = await appWithTransport(async (request) => {
       if (request.url.endsWith("/year/2016/makes")) return json([{ makeName: "Ford" }]);
