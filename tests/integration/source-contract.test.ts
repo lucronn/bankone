@@ -94,7 +94,7 @@ describe("Bankone source contract", () => {
         const path = new URL(request.url).pathname;
         if (path === "/m1/api/year/2022/makes") return json([{ make: "BMW" }]);
         if (path === "/m1/api/year/2022/make/BMW/models")
-          return json({ models: [
+          return json({ contentSource: "MOTOR", models: [
             { id: "model", model: selector.model, engines },
             { id: "sibling", model: "230i", engines: [{ id: "v3", name: "2.0L L4" }] },
           ] });
