@@ -293,10 +293,12 @@ async function matchingModels(ctx: SourceContext, selector: VehicleSelector): Pr
   const ids = [...new Set(selected.flatMap(modelVehicleIds))];
   if (ids.length > 200) fail("INVALID_UPSTREAM_RESPONSE", "Vehicle selection exceeds the supported bound", 502);
   const allowed = ctx.deps.config.upstream.allowedContentSources;
-  const advertised = textField(models.envelope.body, "contentSource");
-  const catalog = advertised || chooseCatalog(make, allowed);
+  const advertised = textField(models.envelope.body, "contentSource").toLowerCase();
+  const catalog = advertised && ids.length
+    ? allowed.find((name) => name.toLowerCase() === advertised)
+    : chooseCatalog(make, allowed);
+  if (!catalog) fail("UPSTREAM_UNAVAILABLE", "Advertised vehicle catalog is unavailable", 502);
   if (!ids.length) return { sources: [makes.bytes, models.bytes], catalog, vehicles: [] as RecordValue[] };
-  if (!allowed.includes(catalog)) fail("UPSTREAM_UNAVAILABLE", "Advertised vehicle catalog is unavailable", 502);
   const vehicles = await fetchSource(ctx, "vehicles", { contentSource: catalog, vehicleIds: ids.join(",") });
   const sources = [makes.bytes, models.bytes, vehicles.bytes];
   const confirmed = rows(vehicles.envelope).filter((item) => ids.includes(textField(item, "vehicleId", "id", "vehicle_id")));
