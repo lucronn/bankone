@@ -40,6 +40,15 @@ function fordModelSegment(params: UpstreamRouteParams): string {
   return segment(params, "vehicleId");
 }
 
+function stellantisModelSegment(params: UpstreamRouteParams): string {
+  // The platform code is part of both the identity and the displayed model.
+  if (typeof params.vehicleId !== "string" ||
+      !/^\d{4}:([A-Z0-9]{2,4}):[A-Za-z0-9 .&'()+-]{1,160} \(\1\)$/.test(params.vehicleId)) {
+    throw new ConnectorError("invalid_request", "Invalid Stellantis model reference", 400);
+  }
+  return segment(params, "vehicleId");
+}
+
 export const UPSTREAM_ROUTES = {
   years: {
     id: "years",
@@ -75,6 +84,13 @@ export const UPSTREAM_ROUTES = {
     responseKind: "json",
     path: (params) => path("source", segment(params, "contentSource"), "vehicles"),
     query: ["vehicleIds"],
+  },
+  stellantisMotorVehicles: {
+    id: "stellantisMotorVehicles",
+    method: "GET",
+    responseKind: "json",
+    path: (params) => path("source", "Stellantis", stellantisModelSegment(params), "motorvehicles"),
+    query: [],
   },
   fordMotorVehicles: {
     id: "fordMotorVehicles",
@@ -231,7 +247,8 @@ export function buildUpstreamRequest(
   if (contentSource !== undefined && !allowedContentSources.includes(String(contentSource))) {
     throw new ConnectorError("invalid_request", "content source is not allowed", 400);
   }
-  if ((routeId === "fordMotorVehicles" || routeId === "fordVehicleName" || routeId === "motorVehicleBatch") &&
+  if ((routeId === "fordMotorVehicles" || routeId === "fordVehicleName" ||
+      routeId === "stellantisMotorVehicles" || routeId === "motorVehicleBatch") &&
       !allowedContentSources.includes("Motor")) {
     throw new ConnectorError("invalid_request", "Motor content source is not allowed", 400);
   }

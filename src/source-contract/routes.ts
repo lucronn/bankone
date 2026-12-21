@@ -18,7 +18,7 @@ type RecordValue = Record<string, unknown>;
 type SourceContext = { requestId: string; request: FastifyRequest; reply: FastifyReply; deps: ApiRouteDependencies };
 type Fetched = { envelope: UpstreamEnvelope<unknown>; bytes: Buffer };
 type VehicleSelector = { year: number; make: string; model: string; vin?: string };
-type ModelMatches = { sources: Buffer[]; catalog: string; vehicles: RecordValue[]; fordModelId?: string };
+type ModelMatches = { sources: Buffer[]; catalog: string; vehicles: RecordValue[]; fordModelId?: string; platformMapped?: boolean };
 
 const driveWords = /\b(?:[24]\s*wd|[afr]\s*wd|4\s*x\s*[24]|(?:four|4|two|2|all|front|rear)[ -]+wheel[ -]+drive)\b/gi;
 const driveAliases: Record<string, string> = {
@@ -150,6 +150,15 @@ async function mappedFordVehicles(
   }
   const vehicleIds = [...namedEngines.keys()];
   if (!vehicleIds.length) return { sources, catalog: "Motor", vehicles: [], fordModelId: modelIds[0] };
+  const confirmed = await confirmedMotorVehicles(ctx, sources, vehicleIds);
+  const vehicles = confirmed.map(value => ({
+    ...value, fordMappingLabel: namedEngines.get(textField(value, "vehicleId", "id", "vehicle_id")),
+  }));
+  return { sources, catalog: "Motor", vehicles, fordModelId: modelIds[0] };
+}
+
+async function confirmedMotorVehicles(ctx: SourceContext, sources: Buffer[], vehicleIds: string[]) {
+  if (!vehicleIds.length) return [];
   if (vehicleIds.length > 200) fail("INVALID_UPSTREAM_RESPONSE", "Vehicle selection exceeds the supported bound", 502);
   const details = await fetchSource(ctx, "motorVehicleBatch", { vehicleIds });
   sources.push(details.bytes);
@@ -158,15 +167,96 @@ async function mappedFordVehicles(
       Array.isArray((detailBody as RecordValue).items))) {
     fail("INVALID_UPSTREAM_RESPONSE", "Motor engine lookup has an invalid shape", 502);
   }
-  const vehicles = rows(details.envelope).flatMap((value) => {
-    const id = textField(value, "vehicleId", "id", "vehicle_id");
-    if (!namedEngines.has(id)) return [];
-    return [{ ...value, fordMappingLabel: namedEngines.get(id) }];
-  });
+  const requested = new Set(vehicleIds);
+  const vehicles = rows(details.envelope).filter(value =>
+    requested.has(textField(value, "vehicleId", "id", "vehicle_id")));
   if (new Set(vehicles.map((item) => textField(item, "vehicleId", "id", "vehicle_id"))).size !== vehicleIds.length)
     fail("INVALID_UPSTREAM_RESPONSE", "Motor lookup did not confirm the mapped engines", 502, true);
-  return { sources, catalog: "Motor", vehicles, fordModelId: modelIds[0] };
+  return vehicles;
 }
+
+// A platform can cover different bodies and model generations. Match the
+// name in whole words, allowing split badges such as “300 S” for “300S”.
+function serviceTrim(model: string, serviceModel: string): string | undefined {
+  const base = model.replace(/ \([A-Z0-9]{2,4}\)$/, "");
+  const words = serviceModel.split(/\s+/);
+  const prefix = normalizeLabel(base);
+  let length = 1;
+  while (length < words.length && normalizeLabel(words.slice(0, length).join(" ")).length < prefix.length)
+    length++;
+  if (normalizeLabel(words.slice(0, length).join(" ")) !== prefix) return undefined;
+  const trim = words.slice(length).join(" ");
+  if (prefix === "500" && /^(?:c|e)\b|\bcabrio\b/i.test(trim)) return undefined;
+  if (prefix === "wrangler" && /\((JK|JL)\)$/.test(model)) {
+    const jk = /^JK\b/i.test(trim);
+    if (jk !== model.endsWith("(JK)")) return undefined;
+  }
+  return trim || serviceModel;
+}
+
+type ServiceEngine = { model: string; trim: string; engine: string; name: string };
+
+// The Stellantis roster contains platform IDs. Only confirmed Motor IDs
+// may become selectable vehicle references.
+async function mappedStellantisVehicles(
+  ctx: SourceContext, selector: VehicleSelector, sources: Buffer[], roster: RecordValue[],
+): Promise<ModelMatches> {
+  const matches = roster.filter(row => normalizeLabel(modelLabel(row)) === normalizeLabel(selector.model));
+  if (!matches.length) return { sources, catalog: "Motor", vehicles: [] };
+  const name = modelLabel(matches[0]);
+  const platform = / \(([A-Z0-9]{2,4})\)$/.exec(name)?.[1];
+  const vehicleId = textField(matches[0], "id");
+  if (!platform || vehicleId !== String(selector.year) + ":" + platform + ":" + name ||
+      matches.some(row => textField(row, "id") !== vehicleId))
+    fail("INVALID_UPSTREAM_RESPONSE", "Stellantis model identity is invalid", 502);
+  if (!ctx.deps.config.upstream.allowedContentSources.includes("Motor"))
+    fail("UPSTREAM_UNAVAILABLE", "Motor vehicle lookup is unavailable", 502, true);
+
+  const mapping = await fetchSource(ctx, "stellantisMotorVehicles", { vehicleId });
+  sources.push(mapping.bytes);
+  const body = mapping.envelope.body;
+  if (!Array.isArray(body)) fail("INVALID_UPSTREAM_RESPONSE", "Invalid platform engine list", 502);
+  const engines = new Map<string, ServiceEngine>();
+  for (const row of body) {
+    const model = textField(row, "model");
+    if (!model || !Array.isArray(row?.engines)) fail("INVALID_UPSTREAM_RESPONSE", "Invalid platform model", 502);
+    const trim = serviceTrim(name, model);
+    if (!trim) continue;
+    for (const entry of row.engines) {
+      const label = textField(entry, "name");
+      if (!isMotorEngineId(entry?.id) || !label) fail("INVALID_UPSTREAM_RESPONSE", "Invalid mapped engine", 502);
+      const size = declaredDisplacement(label);
+      if (!size || size <= 0) continue;
+      const engine = size.toFixed(1) + "L";
+      const previous = engines.get(entry.id);
+      if (previous && (previous.model !== model || previous.name !== label))
+        fail("INVALID_UPSTREAM_RESPONSE", "Conflicting platform engine identities", 502);
+      engines.set(entry.id, { model, trim, engine, name: label });
+    }
+  }
+  const records = await confirmedMotorVehicles(ctx, sources, [...engines.keys()]);
+  const trimCounts = new Map<string, number>();
+  for (const { model, engine } of engines.values()) {
+    const key = model + " " + engine;
+    trimCounts.set(key, (trimCounts.get(key) ?? 0) + 1);
+  }
+  const vehicles: RecordValue[] = [];
+  for (const record of records) {
+    const mapped = engines.get(textField(record, "vehicleId", "id", "vehicle_id"))!;
+    const label = textField(record, "model", "vehicleName", "displayName", "name");
+    if (!normalizeLabel(label).startsWith(normalizeLabel(mapped.model + " " + mapped.name)) ||
+        declaredDisplacement(label) !== declaredDisplacement(mapped.engine))
+      fail("INVALID_UPSTREAM_RESPONSE", "Motor engine details disagree with the platform mapping", 502);
+    // A trim may have both flex and gasoline engines with the same displacement.
+    const count = trimCounts.get(mapped.model + " " + mapped.engine) ?? 0;
+    const fuel = count > 1 ? /\b(GAS|FLEX|DIESEL)\b/i.exec(mapped.name)?.[1] : undefined;
+    const trim = fuel ? mapped.trim + " " + fuel : mapped.trim;
+    if (trim.length > 80 || !/^[A-Za-z0-9 .&'()+/-]+$/.test(trim) || !normalizeLabel(trim)) continue;
+    vehicles.push({ ...record, vehicleName: label, engine: mapped.engine, serviceTrim: trim });
+  }
+  return { sources, catalog: "Motor", vehicles, platformMapped: true };
+}
+
 async function fetchSource(ctx: SourceContext, routeId: UpstreamRouteId, params: UpstreamRouteParams): Promise<Fetched> {
   const admission = ctx.deps.clientRateLimiter.check(ctx.request.ip || "unknown");
   if (!admission.allowed) {
@@ -280,6 +370,11 @@ async function matchingModels(ctx: SourceContext, selector: VehicleSelector): Pr
     return mappedFordVehicles(ctx, selector, [makes.bytes, models.bytes], rows(models.envelope));
   }
   const roster = rows(models.envelope);
+  if (!selector.vin && textField(models.envelope.body, "contentSource").toLowerCase() === "stellantis") {
+    if (!Array.isArray((models.envelope.body as RecordValue).models))
+      fail("INVALID_UPSTREAM_RESPONSE", "Invalid Stellantis model roster", 502);
+    return mappedStellantisVehicles(ctx, selector, [makes.bytes, models.bytes], roster);
+  }
   const requested = normalizeLabel(selector.model);
   const hasExactEngineModel = roster.some((item) =>
     Array.isArray(item.engines) && normalizeLabel(modelLabel(item)) === requested);
@@ -367,10 +462,12 @@ export function registerSourceContractRoutes(app: FastifyInstance, deps: ApiRout
         const engine = textField(item, "engine", "engineName", "engineDescription");
         const drivetrain = textField(item, "drivetrain", "driveType", "driveTrain");
         const region = textField(item, "region", "market");
+        const trim = result.platformMapped && textField(item, "serviceTrim");
         return {
           opaque_ref: encodeReference({ kind: "vehicle", catalog: result.catalog, vehicleId }, deps.config.sourceRefs),
           label: label.slice(0, 512), year: requestedYear, make: requestedMake, model: requestedModel,
-          ...((sourceLabel || !result.fordModelId) ? { configuration: label.slice(0, 512) } : {}),
+          ...(trim ? { source_label: trim, configuration: trim + " " + engine }
+            : (sourceLabel || !result.fordModelId) ? { configuration: label.slice(0, 512) } : {}),
           ...(engine ? { engine: engine.slice(0, 256) } : {}),
           ...(drivetrain ? { drivetrain: drivetrain.slice(0, 128) } : {}),
           ...(region ? { region: region.slice(0, 64) } : {}),
@@ -406,6 +503,12 @@ export function registerSourceContractRoutes(app: FastifyInstance, deps: ApiRout
       if (requestedMarket && ((region && region !== requestedMarket) || (market && market !== requestedMarket))) return null;
       const sourceLabel = textField(item, "vehicleName", "displayName", "name", "modelName");
       const engine = textField(item, "engine", "engineName", "engineDescription");
+      const trim = result.platformMapped && textField(item, "serviceTrim");
+      if (trim) {
+        if (requestedTrim && normalizeLabel(trim) !== requestedTrim) return null;
+        const match = variantMatch(sourceLabel, engine, requestedEngine, requestedDrive, "");
+        return match ? candidate(vehicleId, sourceLabel) : null;
+      }
       if (result.fordModelId || item.rosterEngine === true) {
         const mappedLabel = textField(item, "fordMappingLabel");
         const drives = [item.drivetrain, item.driveType, item.driveTrain].filter((value) => typeof value === "string");

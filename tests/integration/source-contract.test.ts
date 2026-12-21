@@ -189,6 +189,91 @@ describe("Bankone source contract", () => {
     }
   });
 
+  it("keeps same-engine platform trims distinct through catalog, resolution, and article listing", async () => {
+    const log: string[] = [];
+    const url = "/v1/catalog/configurations?year=2018&make=fiat&model=500-ff";
+    const app = await appWithTransport(async request => {
+      const path = new URL(request.url).pathname;
+      log.push(path);
+      if (path === "/m1/api/year/2018/makes") return json([{ makeName: "Fiat" }]);
+      if (path === "/m1/api/year/2018/make/Fiat/models") {
+        return json({ contentSource: "Stellantis", models: [
+          { model: "500 (FF)", id: "2018:FF:500 (FF)" },
+          { model: "500C (FF)", id: "2018:FF:500C (FF)" },
+        ] });
+      }
+      if (path === "/m1/api/source/Stellantis/2018%3AFF%3A500%20(FF)/motorvehicles") {
+        return json(["500 Pop", "500 Pop Plus", "500 C Pop", "500 E", "500 Abarth Cabrio", "500L"].map((model, index) => ({
+          model, engines: [{ id: "12345:" + index, name: "1.4L Turbo" }],
+        })));
+      }
+      if (path === "/m1/api/source/Motor/vehicles") {
+        expect(JSON.parse(String(request.body))).toEqual({ vehicleIds: ["12345:0", "12345:1"] });
+        return json([
+          { id: "12345:1", model: "500 Pop Plus 1.4L Turbo 135HP" },
+          { id: "12345:0", model: "500 Pop 1.4L Turbo" },
+        ]);
+      }
+      if (path === "/m1/api/source/Motor/vehicle/12345%3A0/articles/v2") return json({ articleDetails: [] });
+      throw new Error("Unexpected request");
+    });
+    try {
+      const response = await app.inject({ method: "GET", url });
+      expect(response.statusCode, response.body).toBe(200);
+      const { items } = response.json();
+      expect(items).toMatchObject([
+        { source_label: "Pop Plus", configuration: "Pop Plus 1.4L", engine: "1.4L" },
+        { source_label: "Pop", configuration: "Pop 1.4L", engine: "1.4L" },
+      ]);
+      const resolve = async (configuration: string) => {
+        const result = await app.inject({
+          method: "POST", url: "/v1/vehicle-resolutions",
+          payload: { year: 2018, make: "Fiat", model: "500 FF", configuration, region: "US" },
+        });
+        expect(result.statusCode).toBe(200);
+        return result.json().candidates.map((c: { opaque_ref: string }) => c.opaque_ref);
+      };
+      expect(await resolve("POP 1.4L")).toEqual([items[1].opaque_ref]);
+      expect(await resolve("POPPLUS 1.4L")).toEqual([items[0].opaque_ref]);
+      expect(await resolve("POP 1.6L")).toEqual([]);
+      expect(await resolve("1.4L")).toHaveLength(2);
+      const index = await app.inject({ method: "GET", url: "/v1/vehicles/" + items[1].opaque_ref + "/articles" });
+      expect(index.statusCode).toBe(200);
+      expect(log).toHaveLength(5);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not infer a drivetrain from a platform family or accept unconfirmed engines", async () => {
+    const app = await appWithTransport(async request => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/makes")) return json([{ makeName: "Chrysler" }]);
+      if (path.endsWith("/models")) return json({ contentSource: "Stellantis", models: [
+        { model: "300 (LX)", id: "2018:LX:300 (LX)" },
+        { model: "300S (LX)", id: "2017:LX:300S (LX)" },
+      ] });
+      if (path.endsWith("/motorvehicles")) return json([{ model: "300 Touring", engines: [{ id: "45:21", name: "3.6L" }] }]);
+      if (path.endsWith("/vehicles")) return json([{ id: "45:22", model: "300 Touring 3.6L" }]);
+      throw new Error("Unexpected request");
+    });
+    try {
+      const catalog = (model: string) => app.inject({
+        method: "GET", url: "/v1/catalog/configurations?year=2018&make=chrysler&model=" + model,
+      });
+      const other = await catalog("300-rwd");
+      expect(other.statusCode).toBe(200);
+      expect(other.json()).toMatchObject({ complete: true, items: [] });
+      for (const model of ["300-lx", "300s-lx"]) {
+        const result = await catalog(model);
+        expect(result.statusCode).toBe(502);
+        expect(result.json().error.code).toBe("INVALID_UPSTREAM_RESPONSE");
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it("resolves a Ford Expedition engine to the scoped Motor vehicle and opens its articles", async () => {
     const requests: Parameters<HttpTransport>[0][] = [];
     const engineIds = ["12345:678", "12345:679", "12345:680", "12345:681"];

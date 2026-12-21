@@ -35,6 +35,17 @@ describe("UPSTREAM route registry", () => {
       .toThrow(/engine references/);
   });
 
+  it("accepts platform lookups only for matching Stellantis references and enabled Motor access", () => {
+    const base = "https://sites.motor.com";
+    const params = { vehicleId: "2018:FF:500 (FF)" };
+    expect(buildUpstreamRequest("stellantisMotorVehicles", params, base).url)
+      .toBe(base + "/m1/api/source/Stellantis/2018%3AFF%3A500%20(FF)/motorvehicles");
+    expect(() => buildUpstreamRequest("stellantisMotorVehicles", params, base, ["Toyota"])).toThrow(/Motor content source/);
+    for (const vehicleId of ["2018:BG:500 (FF)", "2018:FF:500", "2018:FF:a/b (FF)"]) {
+      expect(() => buildUpstreamRequest("stellantisMotorVehicles", { vehicleId }, base)).toThrow(/model reference/);
+    }
+  });
+
   it("scopes the Ford model mapping to the enabled Motor source", () => {
     const request = buildUpstreamRequest("fordMotorVehicles", { vehicleId: "2016:Ford:Expedition" }, "https://sites.motor.com");
     expect(request.url).toBe("https://sites.motor.com/m1/api/source/Ford/2016%3AFord%3AExpedition/motorvehicles");
